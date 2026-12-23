@@ -1,0 +1,93 @@
+name: Deploy Cash Memo Studio Staging
+
+on:
+  push:
+    branches: [ai-development]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Source commit SHA or branch in cash-memo-studio (must NOT be main)"
+        required: false
+        default: "ai-development"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject main branch
+        env:
+          SRC_REF: ${{ inputs.source_ref || 'ai-development' }}
+        run: |
+          if [ "$SRC_REF" = "main" ] || [ "$SRC_REF" = "refs/heads/main" ]; then
+            echo "::error::Staging must NEVER deploy from main."
+            exit 1
+          fi
+          echo "Deploying source ref: $SRC_REF"
+
+      - name: Checkout cash-memo-studio (ai-development)
+        uses: actions/checkout@v4
+        with:
+          repository: Zaid851b/cash-memo-studio
+          ref: ${{ inputs.source_ref || 'ai-development' }}
+          path: src
+
+      - name: Record source commit
+        id: src_meta
+        run: |
+          SHA=$(git -C src rev-parse HEAD)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "### Staging Source" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Repository: \`Zaid851b/cash-memo-studio\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ref: \`${{ inputs.source_ref || 'ai-development' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble staging site & rewrite manifest base path
+        run: |
+          mkdir -p _site
+          cp -r src/index.html src/privacy.html src/terms.html src/manifest.json src/sw.js src/logo.svg src/css src/js src/lib src/icons src/screenshots _site/
+          touch _site/.nojekyll
+          python3 - <<'PY'
+          import json
+          with open('_site/manifest.json', 'r', encoding='utf-8') as f:
+              text = f.read()
+          updated = text.replace('/cash-memo-studio/', '/cash-memo-studio-staging/')
+          m = json.loads(updated)
+          assert m['id'] == '/cash-memo-studio-staging/'
+          assert m['scope'] == '/cash-memo-studio-staging/'
+          assert m['start_url'] == '/cash-memo-studio-staging/index.html'
+          assert '/cash-memo-studio/' not in updated
+          with open('_site/manifest.json', 'w', encoding='utf-8') as f:
+              json.dump(m, f, indent=2)
+              f.write('\n')
+          print('manifest.json rewritten & validated for /cash-memo-studio-staging/')
+          PY
+          echo "Checking for leftover production base-path references:"
+          if grep -rn "/cash-memo-studio/" _site/; then
+            echo "::error::Found leftover /cash-memo-studio/ reference in _site/"
+            exit 1
+          fi
+          echo "OK: Zero leftover /cash-memo-studio/ references."
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
