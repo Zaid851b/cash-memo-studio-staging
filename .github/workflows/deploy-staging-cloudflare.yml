@@ -1,0 +1,227 @@
+name: Deploy Cash Memo Studio Staging (Cloudflare Pages)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Source commit SHA or branch in cash-memo-studio (must NOT be main)"
+        required: false
+        default: "ai-development"
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: cloudflare-pages-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy-cloudflare-staging
+    environment: cloudflare-staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Reject production source references
+        shell: bash
+        env:
+          SRC_REF: ${{ inputs.source_ref || 'ai-development' }}
+        run: |
+          set -euo pipefail
+          case "$SRC_REF" in
+            main|refs/heads/main|origin/main|HEAD|baseline-pre-twa-prod*)
+              echo "::error::Staging must NEVER deploy from production ref '$SRC_REF'."
+              exit 1
+              ;;
+          esac
+          echo "Requested staging source ref: $SRC_REF"
+
+      - name: Validate required environment configuration (no values printed)
+        shell: bash
+        env:
+          CF_API_TOKEN_SET: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          CF_ACCOUNT_ID_SET: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          CF_PROJECT: ${{ vars.CF_PAGES_PROJECT }}
+          STAGING_CLIENT_ID_SET: ${{ secrets.STAGING_GOOGLE_CLIENT_ID != '' || vars.STAGING_GOOGLE_CLIENT_ID != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ "$CF_API_TOKEN_SET" != "true" ]; then
+            echo "::error::Missing secret CLOUDFLARE_API_TOKEN in environment cloudflare-staging."
+            missing=1
+          fi
+          if [ "$CF_ACCOUNT_ID_SET" != "true" ]; then
+            echo "::error::Missing secret CLOUDFLARE_ACCOUNT_ID in environment cloudflare-staging."
+            missing=1
+          fi
+          if [ -z "$CF_PROJECT" ]; then
+            echo "::error::Missing variable CF_PAGES_PROJECT in environment cloudflare-staging."
+            missing=1
+          elif ! [[ "$CF_PROJECT" =~ ^[a-z0-9][a-z0-9-]{0,56}[a-z0-9]$ ]]; then
+            echo "::error::Invalid CF_PAGES_PROJECT name format (expected ^[a-z0-9][a-z0-9-]{0,56}[a-z0-9]$)."
+            missing=1
+          fi
+          if [ "$STAGING_CLIENT_ID_SET" != "true" ]; then
+            echo "::error::Missing STAGING_GOOGLE_CLIENT_ID (secret or variable) in environment cloudflare-staging. Refusing to fall back to production OAuth credentials."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All required cloudflare-staging configuration entries are present."
+
+      - name: Checkout cash-memo-studio (non-main ref)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Zaid851b/cash-memo-studio
+          ref: ${{ inputs.source_ref || 'ai-development' }}
+          path: src
+
+      - name: Verify checked-out commit is not production main
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC_SHA=$(git -C src rev-parse HEAD)
+          PROD_MAIN_SHA=$(git ls-remote https://github.com/Zaid851b/cash-memo-studio.git refs/heads/main | awk '{print $1}')
+          if [ -z "$PROD_MAIN_SHA" ]; then
+            echo "::error::Could not resolve production main SHA to verify separation."
+            exit 1
+          fi
+          if [ "$SRC_SHA" = "$PROD_MAIN_SHA" ]; then
+            echo "::error::Checked-out source commit matches production main ($PROD_MAIN_SHA). Aborting staging deploy."
+            exit 1
+          fi
+          echo "### Cloudflare Pages Staging Source" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Repository: \`Zaid851b/cash-memo-studio\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Ref: \`${{ inputs.source_ref || 'ai-development' }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Commit: \`$SRC_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified source commit $SRC_SHA differs from production main."
+
+      - name: Assemble _site, rewrite manifest, inject staging config & validate
+        shell: bash
+        env:
+          STAGING_GOOGLE_CLIENT_ID: ${{ secrets.STAGING_GOOGLE_CLIENT_ID || vars.STAGING_GOOGLE_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site
+          cp -r src/index.html src/privacy.html src/terms.html src/manifest.json src/sw.js src/logo.svg src/css src/js src/lib src/icons src/screenshots _site/
+
+          python3 - <<'PY'
+          import json, os, re
+
+          # 1. Rewrite manifest.json for root scope "/" and validate entries
+          manifest_path = '_site/manifest.json'
+          raw_manifest = open(manifest_path, 'r', encoding='utf-8').read()
+          updated_manifest = raw_manifest.replace('/cash-memo-studio/', '/')
+          assert '/cash-memo-studio/' not in updated_manifest, 'Leftover /cash-memo-studio/ in manifest.json'
+          m = json.loads(updated_manifest)
+          assert m.get('id') == '/', f"Expected id '/', got {m.get('id')}"
+          assert m.get('scope') == '/', f"Expected scope '/', got {m.get('scope')}"
+          assert m.get('start_url') == '/index.html', f"Expected start_url '/index.html', got {m.get('start_url')}"
+
+          screenshots = m.get('screenshots') or []
+          assert len(screenshots) > 0, 'manifest.json screenshots list is empty'
+          for s in screenshots:
+              src = s.get('src', '')
+              assert src.startswith('/screenshots/'), f'Invalid screenshot src: {src}'
+              disk_path = os.path.join('_site', src.lstrip('/'))
+              assert os.path.isfile(disk_path), f'Screenshot file missing on disk: {src}'
+
+          shortcuts = m.get('shortcuts') or []
+          assert len(shortcuts) > 0, 'manifest.json shortcuts list is empty'
+          for sc in shortcuts:
+              url = sc.get('url', '')
+              assert url.startswith('/index.html'), f'Invalid shortcut url: {url}'
+              for ic in sc.get('icons') or []:
+                  isrc = ic.get('src', '')
+                  if isrc.startswith('/'):
+                      assert os.path.isfile(os.path.join('_site', isrc.lstrip('/'))), f'Shortcut icon missing: {isrc}'
+
+          with open(manifest_path, 'w', encoding='utf-8') as f:
+              json.dump(m, f, indent=2)
+              f.write('\n')
+          print(f'manifest.json validated for / ({len(screenshots)} screenshots, {len(shortcuts)} shortcuts).')
+
+          # 2. Extract production OAuth Client ID (never print it), ensure staging differs, and strip from staging copy
+          staging_cid = (os.environ.get('STAGING_GOOGLE_CLIENT_ID') or '').strip()
+          assert staging_cid, 'STAGING_GOOGLE_CLIENT_ID is empty'
+          assert re.match(r'^[0-9]+-[a-z0-9._-]+\.apps\.googleusercontent\.com$', staging_cid), \
+              'STAGING_GOOGLE_CLIENT_ID does not match Google OAuth Web Client ID format'
+
+          ds_path = '_site/js/core/drive-sync.js'
+          ds_src = open(ds_path, 'r', encoding='utf-8').read()
+          match_default = re.search(r"var\s+DEFAULT_CLIENT_ID\s*=\s*'([^']+)';", ds_src)
+          assert match_default, 'Could not locate DEFAULT_CLIENT_ID in src/js/core/drive-sync.js'
+          prod_cid = match_default.group(1)
+          assert staging_cid != prod_cid, 'STAGING_GOOGLE_CLIENT_ID must NOT equal production OAuth Client ID'
+
+          # Remove production fallback inside generated staging artifact only
+          ds_staging = ds_src.replace(match_default.group(0), "var DEFAULT_CLIENT_ID = '';", 1)
+          assert prod_cid not in ds_staging, 'Production Client ID still present in staging drive-sync.js'
+          with open(ds_path, 'w', encoding='utf-8') as f:
+              f.write(ds_staging)
+
+          # 3. Generate staging-only config.js (blank PIN_BACKEND_URL, injected staging GOOGLE_CLIENT_ID)
+          cfg_path = '_site/js/core/config.js'
+          cfg_js = (
+              '/* Generated for isolated Cloudflare Pages staging only. */\n'
+              'window.CMS_CONFIG = Object.assign({}, window.CMS_CONFIG || {}, {\n'
+              '  PIN_BACKEND_URL: "",\n'
+              f'  GOOGLE_CLIENT_ID: {json.dumps(staging_cid)}\n'
+              '});\n'
+          )
+          with open(cfg_path, 'w', encoding='utf-8') as f:
+              f.write(cfg_js)
+
+          cfg_verify = open(cfg_path, 'r', encoding='utf-8').read()
+          assert 'PIN_BACKEND_URL: ""' in cfg_verify, 'Staging PIN_BACKEND_URL must remain empty'
+          assert 'workers.dev' not in cfg_verify, 'Production Worker URL leaked into staging config.js'
+          assert prod_cid not in cfg_verify, 'Production OAuth Client ID leaked into staging config.js'
+
+          # 4. Scan entire _site/ for production base path and production OAuth Client ID leakage
+          for root, _, files in os.walk('_site'):
+              for fn in files:
+                  if not fn.endswith(('.html', '.js', '.json', '.css', '.svg')):
+                      continue
+                  fp = os.path.join(root, fn)
+                  content = open(fp, 'r', encoding='utf-8', errors='ignore').read()
+                  assert '/cash-memo-studio/' not in content, f'Leftover /cash-memo-studio/ found in {fp}'
+                  assert prod_cid not in content, f'Production OAuth Client ID leaked into {fp}'
+
+          print('Staging config injected and leakage scan passed (zero prod Client ID, zero /cash-memo-studio/, blank PIN_BACKEND_URL).')
+          PY
+
+          cat > _site/_headers <<'HEADERS'
+          /sw.js
+            Cache-Control: no-store, no-cache, must-revalidate
+          /manifest.json
+            Content-Type: application/manifest+json; charset=utf-8
+            Cache-Control: no-cache
+          /.well-known/assetlinks.json
+            Content-Type: application/json; charset=utf-8
+          /*
+            X-Content-Type-Options: nosniff
+            Referrer-Policy: strict-origin-when-cross-origin
+            Cross-Origin-Opener-Policy: same-origin-allow-popups
+          HEADERS
+
+          node --check _site/js/core/config.js
+          node --check _site/js/core/drive-sync.js
+          node --check _site/sw.js
+          echo "Generated staging bundle syntax checks passed."
+
+      - name: Set up Node.js (for Wrangler 4.177.0)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deploy to Cloudflare Pages (pinned Wrangler CLI)
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4.177.0'
+          command: pages deploy _site --project-name="${{ vars.CF_PAGES_PROJECT }}" --branch=staging
