@@ -112,15 +112,19 @@ jobs:
           python3 - <<'PY'
           import json, os, re
 
-          # 1. Rewrite manifest.json for root scope "/" and validate entries
+          # 1. Rewrite manifest.json for root scope "/" (start_url: "/") and validate entries
           manifest_path = '_site/manifest.json'
           raw_manifest = open(manifest_path, 'r', encoding='utf-8').read()
           updated_manifest = raw_manifest.replace('/cash-memo-studio/', '/')
           assert '/cash-memo-studio/' not in updated_manifest, 'Leftover /cash-memo-studio/ in manifest.json'
           m = json.loads(updated_manifest)
+          m['start_url'] = '/'
+          for sc in (m.get('shortcuts') or []):
+              if isinstance(sc.get('url'), str) and sc['url'].startswith('/index.html#'):
+                  sc['url'] = '/#' + sc['url'][len('/index.html#'):]
           assert m.get('id') == '/', f"Expected id '/', got {m.get('id')}"
           assert m.get('scope') == '/', f"Expected scope '/', got {m.get('scope')}"
-          assert m.get('start_url') == '/index.html', f"Expected start_url '/index.html', got {m.get('start_url')}"
+          assert m.get('start_url') == '/', f"Expected start_url '/', got {m.get('start_url')}"
 
           screenshots = m.get('screenshots') or []
           assert len(screenshots) > 0, 'manifest.json screenshots list is empty'
@@ -134,7 +138,7 @@ jobs:
           assert len(shortcuts) > 0, 'manifest.json shortcuts list is empty'
           for sc in shortcuts:
               url = sc.get('url', '')
-              assert url.startswith('/index.html'), f'Invalid shortcut url: {url}'
+              assert url == '/' or url.startswith('/#'), f'Invalid shortcut url: {url}'
               for ic in sc.get('icons') or []:
                   isrc = ic.get('src', '')
                   if isrc.startswith('/'):
