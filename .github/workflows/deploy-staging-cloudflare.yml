@@ -169,7 +169,7 @@ jobs:
           with open(ds_path, 'w', encoding='utf-8') as f:
               f.write(ds_staging)
 
-          # 3. Generate staging-only config.js (blank PIN_BACKEND_URL, staging LICENSE_BACKEND_URL, ep1-staging public JWKS, staging GOOGLE_CLIENT_ID)
+          # 3. Preserve base config.js (PLAY_PRODUCTS, PLAY_BASE_PLANS) while stripping prod Worker URLs and appending staging overrides
           lic_url = (os.environ.get('STAGING_LICENSE_BACKEND_URL') or '').strip().rstrip('/')
           assert lic_url.startswith('https://') and 'cms-licensing.' not in lic_url, f'Invalid staging LICENSE_BACKEND_URL: {lic_url}'
           pub_jwks = {
@@ -185,17 +185,21 @@ jobs:
           }
           assert 'd' not in pub_jwks['ep1-staging'], 'Private key material detected in public JWK!'
           cfg_path = '_site/js/core/config.js'
-          cfg_js = (
-              '/* Generated for isolated Cloudflare Pages staging only. */\n'
-              'window.CMS_CONFIG = Object.assign({}, window.CMS_CONFIG || {}, {\n'
+          base_cfg = open(cfg_path, 'r', encoding='utf-8').read()
+          base_cfg = base_cfg.replace('https://cms-pin-lock.zdbastawala.workers.dev', '').replace('https://cms-licensing.zdbastawala.workers.dev', '')
+          with open(cfg_path, 'w', encoding='utf-8') as f:
+              f.write(base_cfg)
+          override_js = (
+              '\n/* Appended for isolated Cloudflare Pages staging only (preserves PLAY_PRODUCTS & PLAY_BASE_PLANS). */\n'
+              'window.CMS_CONFIG = Object.assign(window.CMS_CONFIG || {}, {\n'
               '  PIN_BACKEND_URL: "",\n'
               f'  LICENSE_BACKEND_URL: {json.dumps(lic_url)},\n'
               f'  ENTITLEMENT_PUBLIC_JWKS: {json.dumps(pub_jwks)},\n'
               f'  GOOGLE_CLIENT_ID: {json.dumps(staging_cid)}\n'
               '});\n'
           )
-          with open(cfg_path, 'w', encoding='utf-8') as f:
-              f.write(cfg_js)
+          with open(cfg_path, 'a', encoding='utf-8') as f:
+              f.write(override_js)
 
           cfg_verify = open(cfg_path, 'r', encoding='utf-8').read()
           assert 'PIN_BACKEND_URL: ""' in cfg_verify, 'Staging PIN_BACKEND_URL must remain empty'
@@ -231,6 +235,19 @@ jobs:
           HEADERS
 
           node --check _site/js/core/config.js
+          node -e '
+            const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict");
+            const ctx = { window: {} }; ctx.window = ctx;
+            vm.runInNewContext(fs.readFileSync("_site/js/core/config.js", "utf8"), ctx);
+            const c = ctx.window.CMS_CONFIG;
+            assert.ok(c.PLAY_PRODUCTS && typeof c.PLAY_PRODUCTS === "object");
+            assert.ok(c.PLAY_BASE_PLANS && typeof c.PLAY_BASE_PLANS === "object");
+            assert.equal(c.PIN_BACKEND_URL, "");
+            assert.ok(c.LICENSE_BACKEND_URL.startsWith("https://") && !c.LICENSE_BACKEND_URL.includes("cms-licensing."));
+            assert.equal(c.ENTITLEMENT_PUBLIC_JWKS["ep1-staging"].kid, "ep1-staging");
+            assert.equal("d" in c.ENTITLEMENT_PUBLIC_JWKS["ep1-staging"], false);
+            console.log("Node VM verified config.js preserves PLAY_PRODUCTS, PLAY_BASE_PLANS, PIN_BACKEND_URL, LICENSE_BACKEND_URL & ep1-staging JWKS.");
+          '
           node --check _site/js/core/drive-sync.js
           node --check _site/sw.js
           echo "Generated staging bundle syntax checks passed."
