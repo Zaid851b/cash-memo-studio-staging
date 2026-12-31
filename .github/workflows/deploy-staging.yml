@@ -90,6 +90,10 @@ jobs:
               }
           }
           assert 'd' not in pub_jwks['ep1-staging'], 'Private key material detected in public JWK!'
+          base_cfg = open('_site/js/core/config.js', 'r', encoding='utf-8').read()
+          base_cfg = base_cfg.replace('https://cms-licensing.zdbastawala.workers.dev', '')
+          with open('_site/js/core/config.js', 'w', encoding='utf-8') as f:
+              f.write(base_cfg)
           override_js = (
               '\n/* Appended for isolated GitHub Pages staging only (preserves base config.js properties). */\n'
               'window.CMS_CONFIG = Object.assign(window.CMS_CONFIG || {}, {\n'
