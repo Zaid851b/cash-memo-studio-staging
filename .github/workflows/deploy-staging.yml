@@ -54,12 +54,15 @@ jobs:
           echo "- Commit: \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Assemble staging site & rewrite manifest base path
+        env:
+          STAGING_LICENSE_BACKEND_URL: ${{ vars.STAGING_LICENSE_BACKEND_URL || 'https://cms-licensing-staging.zdbastawala.workers.dev' }}
         run: |
           mkdir -p _site
           cp -r src/index.html src/privacy.html src/terms.html src/manifest.json src/sw.js src/logo.svg src/css src/js src/lib src/icons src/screenshots _site/
           touch _site/.nojekyll
           python3 - <<'PY'
-          import json
+          import json, os
+
           with open('_site/manifest.json', 'r', encoding='utf-8') as f:
               text = f.read()
           updated = text.replace('/cash-memo-studio/', '/cash-memo-studio-staging/')
@@ -72,13 +75,38 @@ jobs:
               json.dump(m, f, indent=2)
               f.write('\n')
           print('manifest.json rewritten & validated for /cash-memo-studio-staging/')
+
+          lic_url = (os.environ.get('STAGING_LICENSE_BACKEND_URL') or '').strip().rstrip('/')
+          assert lic_url.startswith('https://') and 'cms-licensing.' not in lic_url, f'Invalid staging LICENSE_BACKEND_URL: {lic_url}'
+          pub_jwks = {
+              "ep1-staging": {
+                  "key_ops": ["verify"],
+                  "ext": True,
+                  "kty": "EC",
+                  "x": "51y1syE4C7oDH5Z3JJBVDyzdEA4GpPuthqhUaugrD3o",
+                  "y": "kwJSgSx4S9TQMIyup1nwCMIppof-rSdP7OmoCifi6Xs",
+                  "crv": "P-256",
+                  "kid": "ep1-staging"
+              }
+          }
+          assert 'd' not in pub_jwks['ep1-staging'], 'Private key material detected in public JWK!'
+          cfg_js = (
+              '/* Generated for isolated GitHub Pages staging only. */\n'
+              'window.CMS_CONFIG = Object.assign({}, window.CMS_CONFIG || {}, {\n'
+              f'  LICENSE_BACKEND_URL: {json.dumps(lic_url)},\n'
+              f'  ENTITLEMENT_PUBLIC_JWKS: {json.dumps(pub_jwks)}\n'
+              '});\n'
+          )
+          with open('_site/js/core/config.js', 'w', encoding='utf-8') as f:
+              f.write(cfg_js)
           PY
-          echo "Checking for leftover production base-path references:"
-          if grep -rn "/cash-memo-studio/" _site/; then
-            echo "::error::Found leftover /cash-memo-studio/ reference in _site/"
+          node --check _site/js/core/config.js
+          echo "Checking for leftover production base-path or production licensing URL references:"
+          if grep -rnE "/cash-memo-studio/|cms-licensing\.zdbastawala\.workers\.dev|ENTITLEMENT_SIGNING_PRIVATE_JWK" _site/; then
+            echo "::error::Found leftover production reference or private key reference in _site/"
             exit 1
           fi
-          echo "OK: Zero leftover /cash-memo-studio/ references."
+          echo "OK: Zero leftover production references and ep1-staging public JWKS validated."
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
